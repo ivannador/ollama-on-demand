@@ -1,0 +1,20 @@
+# /etc/default/idle-shutdown — all settings are optional; these are the defaults.
+
+# Power off after this many minutes without activity (boot counts as activity).
+IDLE_MINUTES=20
+# 5-minute load average above which the machine counts as busy.
+LOAD_THRESHOLD=3.0
+# A model loaded in this Ollama counts as activity. Empty disables the check.
+OLLAMA_URL=http://127.0.0.1:11434
+# Inbound SSH connections running a command, and any RDP connection, count as activity.
+SSH_PORTS=22
+RDP_PORTS=3389
+# Running processes with these names count as activity.
+BUSY_COMMANDS=apt,apt-get,dpkg
+# GPU compute processes with these names don't count (Ollama's own runners).
+GPU_PROCESS_ALLOWLIST=ollama,llama-server
+# Shells under these terminal-server processes count as activity, e.g. "tmux: server". Empty = off.
+TERMINAL_SERVERS=
+# Any matching file keeps the machine on: touch ~/.keep-awake, remove it when done.
+KEEP_AWAKE_GLOB=/home/*/.keep-awake
+STATE_FILE=/var/lib/idle-shutdown/last-busy

@@ -1,0 +1,8 @@
+[Unit]
+Description=Power off when Ollama and users are idle
+After=ollama.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/default/idle-shutdown
+ExecStart=/usr/local/sbin/idle-shutdown

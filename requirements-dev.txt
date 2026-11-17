@@ -1,0 +1,2 @@
+-r broker/requirements.txt
+pytest>=8

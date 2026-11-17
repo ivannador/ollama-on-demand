@@ -1,0 +1,21 @@
+# systemd unit for the broker. Adjust paths and User=, then:
+#   sudo cp ollama-on-demand.service /etc/systemd/system/ && sudo systemctl enable --now ollama-on-demand
+[Unit]
+Description=ollama-on-demand broker (Wake-on-LAN GPU proxy for Ollama)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ollama-on-demand
+WorkingDirectory=/opt/ollama-on-demand/broker
+EnvironmentFile=/etc/ollama-on-demand.env
+ExecStart=/opt/ollama-on-demand/broker/.venv/bin/uvicorn broker:create_app --factory --host 0.0.0.0 --port 11435
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""
+Power off a GPU host that doubles as a workstation, once neither Ollama nor a
+person has used it for IDLE_MINUTES.
+
+Runs from a systemd timer as root. Each run either records activity or, after
+IDLE_MINUTES without any, powers off. `--dry-run` only reports.
+Settings: environment variables, usually from /etc/default/idle-shutdown.
+"""
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+
+
+def _list(value: str) -> tuple[str, ...]:
+    return tuple(part.strip() for part in value.split(",") if part.strip())
+
+
+@dataclass(frozen=True)
+class Config:
+    idle_minutes: float = 20
+    load_threshold: float = 3.0
+    ollama_url: str = "http://127.0.0.1:11434"
+    ssh_ports: tuple[str, ...] = ("22",)
+    rdp_ports: tuple[str, ...] = ("3389",)
+    busy_commands: tuple[str, ...] = ("apt", "apt-get", "dpkg")
+    gpu_process_allowlist: tuple[str, ...] = ("ollama", "llama-server")
+    terminal_servers: tuple[str, ...] = ()
+    keep_awake_glob: str = "/home/*/.keep-awake"
+    state_file: str = "/var/lib/idle-shutdown/last-busy"
+
+    @classmethod
+    def from_env(cls, env=None) -> "Config":
+        env = os.environ if env is None else env
+        defaults = cls()
+        return cls(
+            idle_minutes=float(env.get("IDLE_MINUTES", defaults.idle_minutes)),
+            load_threshold=float(env.get("LOAD_THRESHOLD", defaults.load_threshold)),
+            ollama_url=env.get("OLLAMA_URL", defaults.ollama_url),
+            ssh_ports=_list(env.get("SSH_PORTS", ",".join(defaults.ssh_ports))),
+            rdp_ports=_list(env.get("RDP_PORTS", ",".join(defaults.rdp_ports))),
+            busy_commands=_list(env.get("BUSY_COMMANDS", ",".join(defaults.busy_commands))),
+            gpu_process_allowlist=_list(env.get("GPU_PROCESS_ALLOWLIST", ",".join(defaults.gpu_process_allowlist))),
+            terminal_servers=_list(env.get("TERMINAL_SERVERS", "")),
+            keep_awake_glob=env.get("KEEP_AWAKE_GLOB", defaults.keep_awake_glob),
+            state_file=env.get("STATE_FILE", defaults.state_file),
+        )
+
+
+def run(*args: str) -> str:
+    try:
+        return subprocess.run(args, capture_output=True, text=True, timeout=15).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def process_table(proc: str = "/proc") -> dict[int, tuple[int, str]]:
+    """pid -> (ppid, comm) for every process."""
+    table = {}
+
+    for stat in glob.glob(f"{proc}/[0-9]*/stat"):
+        try:
+            raw = Path(stat).read_text()
+        except OSError:
+            continue
+
+        # "pid (comm) state ppid ...": comm may contain spaces and parentheses.
+        comm = raw[raw.index("(") + 1:raw.rindex(")")]
+        ppid = int(raw[raw.rindex(")") + 2:].split()[1])
+        table[int(Path(stat).parent.name)] = (ppid, comm)
+
+    return table
+
+
+def descendants(pid: int, table: dict[int, tuple[int, str]]) -> list[str]:
+    """Names of every process below pid."""
+    children: dict[int, list[int]] = {}
+    for child, (parent, _comm) in table.items():
+        children.setdefault(parent, []).append(child)
+
+    names, stack = [], [pid]
+    while stack:
+        for child in children.get(stack.pop(), []):
+            names.append(table[child][1])
+            stack.append(child)
+
+    return names
+
+
+def remote_activity(ss_output: str, table, ssh_ports, rdp_ports) -> list[str]:
+    """
+    From `ss -Htnp state established`: RDP connections, SSH connections that run a
+    shell or command, and SSH port forwards in use. An idle tunnel doesn't count.
+    """
+    reasons = []
+
+    for line in ss_output.splitlines():
+        fields = line.split()
+        if len(fields) < 4:
+            continue
+
+        local, peer = fields[2], fields[3]
+        port = local.rsplit(":", 1)[-1]
+        pids = [int(p) for p in re.findall(r"pid=(\d+)", line)]
+        is_sshd = '"sshd' in line
+
+        if port in rdp_ports:
+            reasons.append("rdp")
+        elif port in ssh_ports and any(
+            name not in ("sshd", "sshd-session")
+            for pid in pids
+            for name in descendants(pid, table)
+        ):
+            reasons.append("ssh")
+        elif is_sshd and peer.startswith(("127.", "[::1]:", "[::ffff:127.")):
+            reasons.append(f"ssh-forward:{peer.rsplit(':', 1)[-1]}")
+
+    return reasons
+
+
+def terminal_sessions(table, servers) -> int:
+    """Shells open under a terminal server process (e.g. tmux, Rex)."""
+    server_pids = {pid for pid, (_ppid, comm) in table.items() if comm in servers}
+    return sum(1 for _pid, (ppid, _comm) in table.items() if ppid in server_pids)
+
+
+def ollama_models(url: str) -> list[str]:
+    if not url:
+        return []
+    try:
+        with urllib.request.urlopen(f"{url.rstrip('/')}/api/ps", timeout=5) as response:
+            return [m["name"] for m in json.load(response).get("models", [])]
+    except Exception:
+        return []
+
+
+def user_sessions() -> list[str]:
+    """Logged-in user sessions: local desktop, RDP, SSH with a logind session."""
+    sessions = []
+
+    for line in run("loginctl", "list-sessions", "--no-legend").splitlines():
+        session_id = line.split()[0]
+        props = dict(
+            prop.split("=", 1)
+            for prop in run(
+                "loginctl", "show-session", session_id,
+                "-p", "Class", "-p", "State", "-p", "Name", "-p", "Remote",
+            ).splitlines()
+            if "=" in prop
+        )
+
+        if props.get("Class", "").startswith("user") and props.get("State") in ("active", "online"):
+            where = "remote" if props.get("Remote") == "yes" else "local"
+            sessions.append(f"{props.get('Name')}@{where}")
+
+    return sessions
+
+
+def other_gpu_processes(allowlist) -> list[str]:
+    output = run("nvidia-smi", "--query-compute-apps=process_name", "--format=csv,noheader")
+    return [
+        os.path.basename(name.strip())
+        for name in output.splitlines()
+        if name.strip() and not any(allowed in name for allowed in allowlist)
+    ]
+
+
+def shutdown_inhibitors() -> list[str]:
+    """Block-mode shutdown inhibitors, e.g. `systemd-inhibit --what=shutdown <job>`."""
+    output = run(
+        "busctl", "call", "--json=short",
+        "org.freedesktop.login1", "/org/freedesktop/login1",
+        "org.freedesktop.login1.Manager", "ListInhibitors",
+    )
+    try:
+        inhibitors = json.loads(output)["data"][0]
+    except (ValueError, KeyError, IndexError):
+        return []
+
+    return [
+        who
+        for what, who, _why, mode, _uid, _pid in inhibitors
+        if mode == "block" and "shutdown" in what.split(":")
+    ]
+
+
+def busy_reasons(config: Config) -> list[str]:
+    table = process_table()
+    reasons = []
+
+    if models := ollama_models(config.ollama_url):
+        reasons.append(f"ollama({','.join(models)})")
+    if sessions := user_sessions():
+        reasons.append(f"session({','.join(sessions)})")
+    if remote := remote_activity(
+        run("ss", "-Htnp", "state", "established"), table, config.ssh_ports, config.rdp_ports
+    ):
+        reasons.append(f"remote({','.join(remote)})")
+    if config.terminal_servers and (shells := terminal_sessions(table, config.terminal_servers)):
+        reasons.append(f"terminals({shells})")
+    if gpu := other_gpu_processes(config.gpu_process_allowlist):
+        reasons.append(f"gpu({','.join(gpu)})")
+    if (load := os.getloadavg()[1]) > config.load_threshold:
+        reasons.append(f"load({load:.1f})")
+    if running := sorted({comm for _ppid, comm in table.values() if comm in config.busy_commands}):
+        reasons.append(f"running({','.join(running)})")
+    if inhibitors := shutdown_inhibitors():
+        reasons.append(f"inhibitor({','.join(inhibitors)})")
+    if flags := glob.glob(config.keep_awake_glob):
+        reasons.append(f"keep-awake({','.join(flags)})")
+
+    return reasons
+
+
+def last_busy(state_file: Path) -> float:
+    """Last recorded activity; boot time counts as activity."""
+    boot = time.time() - float(Path("/proc/uptime").read_text().split()[0])
+    try:
+        recorded = float(state_file.read_text())
+    except (OSError, ValueError):
+        recorded = 0.0
+    return max(recorded, boot)
+
+
+def main(argv: list[str]) -> None:
+    config = Config.from_env()
+    dry_run = "--dry-run" in argv
+    state_file = Path(config.state_file)
+    now = time.time()
+
+    if reasons := busy_reasons(config):
+        print(f"busy: {' '.join(reasons)}")
+        if not dry_run:
+            state_file.parent.mkdir(parents=True, exist_ok=True)
+            state_file.write_text(f"{now:.0f}\n")
+        return
+
+    idle_minutes = (now - last_busy(state_file)) / 60
+    if idle_minutes < config.idle_minutes:
+        print(f"idle {idle_minutes:.0f}/{config.idle_minutes:.0f} min")
+        return
+
+    print(f"idle {idle_minutes:.0f} min, powering off{' (dry run)' if dry_run else ''}")
+    if not dry_run:
+        subprocess.run(["systemctl", "poweroff"], check=False)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
