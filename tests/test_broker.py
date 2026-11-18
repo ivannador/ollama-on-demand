@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import sys
@@ -163,6 +164,43 @@ def test_model_management_is_not_proxied():
 def test_clients_outside_allowed_networks_are_rejected():
     with client(FakeOllamas(), client_ip="192.168.1.50") as c:
         assert c.post("/api/chat", json=CHAT).status_code == 403
+
+
+class DisconnectingRequest:
+    """Reports a client disconnect after the given number of checks."""
+
+    def __init__(self, connected_checks: int):
+        self.connected_checks = connected_checks
+
+    async def is_disconnected(self) -> bool:
+        self.connected_checks -= 1
+        return self.connected_checks < 0
+
+
+def test_client_disconnect_cancels_the_upstream_request():
+    cancelled = []
+
+    async def generating():
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            cancelled.append(True)
+            raise
+
+    async def run():
+        with pytest.raises(b.ClientDisconnected):
+            await b.unless_disconnected(DisconnectingRequest(2), generating(), interval=0.01)
+        await asyncio.sleep(0.01)
+
+    asyncio.run(run())
+    assert cancelled == [True]
+
+
+def test_finished_upstream_request_is_returned():
+    async def answered():
+        return "response"
+
+    assert asyncio.run(b.unless_disconnected(DisconnectingRequest(5), answered(), interval=0.01)) == "response"
 
 
 def test_health_does_not_wake():

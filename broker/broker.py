@@ -154,6 +154,27 @@ def error_response(status_code: int, message: str) -> JSONResponse:
     return JSONResponse({"error": message}, status_code=status_code)
 
 
+class ClientDisconnected(Exception):
+    pass
+
+
+async def unless_disconnected(request: Request, coro, interval: float = 1):
+    """
+    Await coro, cancelling it if the client disconnects first. Ollama sends no headers
+    for a non-streamed request until generation ends, so without this a client timeout
+    would leave the GPU generating.
+    """
+    task = asyncio.ensure_future(coro)
+    try:
+        while not task.done():
+            if await request.is_disconnected():
+                raise ClientDisconnected
+            await asyncio.wait({task}, timeout=interval)
+        return task.result()
+    finally:
+        task.cancel()
+
+
 class AllowedClientsOnly:
     """Reject clients outside the allowed networks; the broker usually listens on all interfaces."""
 
@@ -377,6 +398,13 @@ def create_app(settings: Settings | None = None, transport=None, wol=send_wol) -
 
     @app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"])
     async def proxy(path: str, request: Request):
+        try:
+            return await forward(path, request)
+        except ClientDisconnected:
+            log.info("/%s: client disconnected, upstream request cancelled", path)
+            return error_response(499, "client disconnected")
+
+    async def forward(path: str, request: Request):
         broker: Broker = request.app.state.broker
         mode, path = split_mode("/" + path)
         is_inference = path in INFERENCE_PATHS
@@ -401,7 +429,7 @@ def create_app(settings: Settings | None = None, transport=None, wol=send_wol) -
 
         async def send_to(url: str, body: bytes):
             upstream_request = broker.client.build_request(request.method, url, headers=headers, content=body)
-            return await broker.client.send(upstream_request, stream=True)
+            return await unless_disconnected(request, broker.client.send(upstream_request, stream=True))
 
         try:
             response = await send_to(upstream + path + query, broker.remap(raw_body, route))
