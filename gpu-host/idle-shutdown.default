@@ -6,12 +6,15 @@ IDLE_MINUTES=20
 LOAD_THRESHOLD=3.0
 # A model loaded in this Ollama counts as activity. Empty disables the check.
 OLLAMA_URL=http://127.0.0.1:11434
+# A request to this llama-server since the last check counts as activity (needs its /slots
+# endpoint, on by default), e.g. http://127.0.0.1:8080. Empty disables the check.
+LLAMA_SERVER_URL=
 # Inbound SSH connections running a command, and any RDP connection, count as activity.
 SSH_PORTS=22
 RDP_PORTS=3389
 # Running processes with these names count as activity.
 BUSY_COMMANDS=apt,apt-get,dpkg
-# GPU compute processes with these names don't count (Ollama's own runners).
+# GPU compute processes with these names don't count (the inference servers themselves).
 GPU_PROCESS_ALLOWLIST=ollama,llama-server
 # Shells under these terminal-server processes count as activity, e.g. "tmux: server". Empty = off.
 TERMINAL_SERVERS=

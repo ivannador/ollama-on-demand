@@ -1,6 +1,6 @@
 """
-An Ollama-compatible proxy that wakes a GPU host with Wake-on-LAN, checks that the
-model really runs on the GPU, and falls back to a CPU Ollama instance when allowed.
+A proxy for Ollama or llama.cpp's llama-server that wakes the GPU host with Wake-on-LAN,
+waits until the model is ready there, and falls back to a CPU Ollama instance when allowed.
 
 Run: uvicorn broker:create_app --factory --host 0.0.0.0 --port 11435
 Configuration comes from OOD_* environment variables (see config.example.env).
@@ -29,6 +29,9 @@ INFERENCE_PATHS = {
     "/api/generate",
     "/api/embed",
     "/api/embeddings",
+    "/v1/chat/completions",
+    "/v1/completions",
+    "/v1/embeddings",
 }
 
 # Read-only metadata. Model management (pull, create, delete, ...) is not proxied.
@@ -38,7 +41,10 @@ METADATA_PATHS = {
     "/api/show",
     "/api/ps",
     "/api/version",
+    "/v1/models",
 }
+
+GPU_BACKENDS = ("ollama", "llama-server")
 
 HOP_BY_HOP_HEADERS = {
     "host",
@@ -77,6 +83,7 @@ class Settings:
     gpu_url: str
     gpu_model: str
     wol_mac: str
+    gpu_backend: str = "ollama"
     wol_broadcast: str = "255.255.255.255"
     wol_port: int = 9
     cpu_url: str | None = None
@@ -97,12 +104,17 @@ class Settings:
         if missing:
             raise RuntimeError(f"missing settings: {', '.join(missing)}")
 
+        backend = env.get("OOD_GPU_BACKEND", "ollama")
+        if backend not in GPU_BACKENDS:
+            raise RuntimeError(f"OOD_GPU_BACKEND must be one of: {', '.join(GPU_BACKENDS)}")
+
         networks = env.get("OOD_ALLOWED_NETWORKS", "127.0.0.0/8")
 
         return cls(
             gpu_url=env["OOD_GPU_URL"].rstrip("/"),
             gpu_model=env["OOD_GPU_MODEL"],
             wol_mac=env["OOD_WOL_MAC"],
+            gpu_backend=backend,
             wol_broadcast=env.get("OOD_WOL_BROADCAST", "255.255.255.255"),
             wol_port=int(env.get("OOD_WOL_PORT", "9")),
             cpu_url=(env.get("OOD_CPU_URL") or "").rstrip("/") or None,
@@ -212,6 +224,26 @@ class Broker:
         except Exception:
             return False, []
 
+    async def gpu_probe(self) -> tuple[bool, list[str]]:
+        """Whether the GPU host's API is reachable, and its model names."""
+        if self.settings.gpu_backend == "ollama":
+            return await self.probe(self.settings.gpu_url)
+
+        try:
+            response = await self.client.get(f"{self.settings.gpu_url}/v1/models", timeout=httpx.Timeout(3, connect=2))
+            response.raise_for_status()
+            return True, [m["id"] for m in response.json().get("data", [])]
+        except Exception:
+            return False, []
+
+    async def llama_server_ready(self) -> bool:
+        """llama-server answers /health with 200 only once its model is loaded."""
+        try:
+            response = await self.client.get(f"{self.settings.gpu_url}/health", timeout=httpx.Timeout(3, connect=2))
+            return response.status_code == 200
+        except Exception:
+            return False
+
     async def gpu_model_vram(self) -> int | None:
         """VRAM held by the GPU model; 0 if not loaded, None if the API failed."""
         try:
@@ -235,11 +267,7 @@ class Broker:
         self.unavailable_until = now + self.settings.cooldown
 
     async def gpu_ready(self) -> bool:
-        """
-        Verify GPU inference, not just a reachable API: Ollama can silently run on
-        the CPU after a wake. A model holding VRAM is enough; otherwise run a
-        one-token request and check its VRAM allocation.
-        """
+        """Whether the GPU host can serve inference now; results are cached briefly."""
         if time.monotonic() < self.verified_until:
             return True
         if time.monotonic() < self.probe_retry_after:
@@ -251,45 +279,58 @@ class Broker:
             if time.monotonic() < self.probe_retry_after:
                 return False
 
-            reachable, models = await self.probe(self.settings.gpu_url)
-            if not reachable:
-                return False
+            if self.settings.gpu_backend == "llama-server":
+                ready = await self.llama_server_ready()
+            else:
+                ready = await self.ollama_gpu_ready()
 
-            if self.settings.gpu_model not in models:
-                log.warning("GPU host is missing model %s", self.settings.gpu_model)
-                self.probe_retry_after = time.monotonic() + self.settings.failed_cache
-                return False
-
-            vram = await self.gpu_model_vram()
-            if not vram:
-                try:
-                    response = await self.client.post(
-                        f"{self.settings.gpu_url}/api/chat",
-                        json={
-                            "model": self.settings.gpu_model,
-                            "messages": [{"role": "user", "content": "Reply with exactly: OK"}],
-                            "stream": False,
-                            "think": False,
-                            "keep_alive": "5m",
-                            "options": {"num_predict": 1},
-                        },
-                        timeout=httpx.Timeout(self.settings.probe_timeout, connect=3, write=5, pool=5),
-                    )
-                    response.raise_for_status()
-                except Exception as exc:
-                    log.warning("GPU probe inference failed: %r", exc)
-                    self._cool_down()
-                    return False
-
-                vram = await self.gpu_model_vram()
-
-            if vram:
+            if ready:
                 self.verified_until = time.monotonic() + self.settings.verified_cache
-                return True
+            return ready
 
-            log.warning("GPU probe ran without VRAM allocation; CUDA likely unavailable")
+    async def ollama_gpu_ready(self) -> bool:
+        """
+        Verify GPU inference, not just a reachable API: Ollama can silently run on
+        the CPU after a wake. A model holding VRAM is enough; otherwise run a
+        one-token request and check its VRAM allocation.
+        """
+        reachable, models = await self.probe(self.settings.gpu_url)
+        if not reachable:
+            return False
+
+        if self.settings.gpu_model not in models:
+            log.warning("GPU host is missing model %s", self.settings.gpu_model)
+            self.probe_retry_after = time.monotonic() + self.settings.failed_cache
+            return False
+
+        if await self.gpu_model_vram():
+            return True
+
+        try:
+            response = await self.client.post(
+                f"{self.settings.gpu_url}/api/chat",
+                json={
+                    "model": self.settings.gpu_model,
+                    "messages": [{"role": "user", "content": "Reply with exactly: OK"}],
+                    "stream": False,
+                    "think": False,
+                    "keep_alive": "5m",
+                    "options": {"num_predict": 1},
+                },
+                timeout=httpx.Timeout(self.settings.probe_timeout, connect=3, write=5, pool=5),
+            )
+            response.raise_for_status()
+        except Exception as exc:
+            log.warning("GPU probe inference failed: %r", exc)
             self._cool_down()
             return False
+
+        if await self.gpu_model_vram():
+            return True
+
+        log.warning("GPU probe ran without VRAM allocation; CUDA likely unavailable")
+        self._cool_down()
+        return False
 
     async def wake_gpu(self) -> bool:
         """Send one WOL packet and wait for verified GPU inference; a failure starts a cooldown."""
@@ -329,8 +370,8 @@ class Broker:
         return None
 
     async def select_metadata(self) -> tuple[str, str]:
-        """An available Ollama API, without waking anything."""
-        gpu_ok, _ = await self.probe(self.settings.gpu_url)
+        """An available API, without waking anything."""
+        gpu_ok, _ = await self.gpu_probe()
         if gpu_ok or not self.settings.cpu_url:
             return self.settings.gpu_url, "gpu"
         return self.settings.cpu_url, "cpu"
@@ -371,19 +412,33 @@ def create_app(settings: Settings | None = None, transport=None, wol=send_wol) -
 
     @app.get("/health")
     async def health(request: Request):
-        """Reachability and CUDA evidence; never wakes the GPU host or starts inference."""
+        """Reachability and readiness; never wakes the GPU host or starts inference."""
         broker: Broker = request.app.state.broker
-        gpu_ok, gpu_models = await broker.probe(settings.gpu_url)
+        gpu_ok, gpu_models = await broker.gpu_probe()
         cpu_ok, cpu_models = await broker.probe(settings.cpu_url) if settings.cpu_url else (False, [])
-        vram = await broker.gpu_model_vram() if gpu_ok else None
+        vram = None
 
-        if vram:
+        if not gpu_ok:
+            ready = False
+        elif settings.gpu_backend == "llama-server":
+            ready = await broker.llama_server_ready()
+        else:
+            vram = await broker.gpu_model_vram()
+            ready = bool(vram)
+
+        if ready:
             broker.verified_until = time.monotonic() + settings.verified_cache
-        verified = bool(vram) or time.monotonic() < broker.verified_until
+        ready = ready or time.monotonic() < broker.verified_until
 
         return {
-            "route": "gpu" if verified else "cpu" if cpu_ok else "unavailable",
-            "gpu": {"reachable": gpu_ok, "cuda_verified": verified, "vram_bytes": vram, "models": gpu_models},
+            "route": "gpu" if ready else "cpu" if cpu_ok else "unavailable",
+            "gpu": {
+                "backend": settings.gpu_backend,
+                "reachable": gpu_ok,
+                "ready": ready,
+                "vram_bytes": vram,
+                "models": gpu_models,
+            },
             "cpu": {"reachable": cpu_ok, "models": cpu_models} if settings.cpu_url else None,
             "gpu_cooldown": max(0, round(broker.unavailable_until - time.monotonic())),
         }

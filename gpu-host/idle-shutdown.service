@@ -1,5 +1,5 @@
 [Unit]
-Description=Power off when Ollama and users are idle
+Description=Power off when the inference server and users are idle
 After=ollama.service
 
 [Service]

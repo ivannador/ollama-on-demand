@@ -43,11 +43,24 @@ def streamed(payload: dict) -> httpx.Response:
 
 
 class FakeOllamas:
-    """A GPU and a CPU Ollama server behind an httpx MockTransport."""
+    """A GPU server (Ollama or llama-server) and a CPU Ollama behind an httpx MockTransport."""
 
-    def __init__(self, gpu_up=True, gpu_vram=True):
+    def __init__(self, gpu_up=True, gpu_vram=True, gpu_backend="ollama", gpu_loading=False):
         self.gpu_up = gpu_up
         self.gpu_vram = gpu_vram
+        self.gpu_backend = gpu_backend
+        self.gpu_loading = gpu_loading
+
+    def llama_server(self, request: httpx.Request, body: dict) -> httpx.Response:
+        if self.gpu_loading:
+            return httpx.Response(503, json={"error": {"code": 503, "message": "Loading model"}})
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"})
+        if request.url.path == "/v1/models":
+            return streamed({"object": "list", "data": [{"id": "big"}]})
+        if not request.url.path.startswith("/v1/"):
+            return httpx.Response(404, json={"error": {"code": 404, "message": "File Not Found"}})
+        return streamed({"served_by": "gpu", "model": body.get("model")})
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content or b"{}")
@@ -55,6 +68,8 @@ class FakeOllamas:
         if request.url.host == "gpu.test":
             if not self.gpu_up:
                 raise httpx.ConnectError("host down", request=request)
+            if self.gpu_backend == "llama-server":
+                return self.llama_server(request, body)
             if request.url.path == "/api/tags":
                 return httpx.Response(200, json={"models": [{"name": "big:latest"}]})
             if request.url.path == "/api/ps":
@@ -166,6 +181,33 @@ def test_clients_outside_allowed_networks_are_rejected():
         assert c.post("/api/chat", json=CHAT).status_code == 403
 
 
+LLAMA_CHAT = {"model": "big", "messages": [{"role": "user", "content": "hi"}]}
+
+
+def test_llama_server_serves_openai_api_on_gpu():
+    wol_calls = []
+    fake = FakeOllamas(gpu_backend="llama-server")
+    with client(fake, wol_calls, gpu_backend="llama-server", gpu_model="big") as c:
+        response = c.post("/gpu/v1/chat/completions", json=LLAMA_CHAT)
+        models = c.get("/v1/models").json()
+        health = c.get("/health").json()
+    assert response.json() == {"served_by": "gpu", "model": "big"}
+    assert models["data"] == [{"id": "big"}]
+    assert health["gpu"] == {"backend": "llama-server", "reachable": True, "ready": True, "vram_bytes": None, "models": ["big"]}
+    assert wol_calls == []
+
+
+def test_llama_server_still_loading_is_not_ready():
+    wol_calls = []
+    fake = FakeOllamas(gpu_backend="llama-server", gpu_loading=True)
+    with client(fake, wol_calls, gpu_backend="llama-server", gpu_model="big") as c:
+        gpu_only = c.post("/gpu/v1/chat/completions", json=LLAMA_CHAT)
+        with_fallback = c.post("/v1/chat/completions", json=LLAMA_CHAT)
+    assert gpu_only.status_code == 503
+    assert with_fallback.json() == {"served_by": "cpu", "model": "small:latest"}
+    assert len(wol_calls) == 1
+
+
 class DisconnectingRequest:
     """Reports a client disconnect after the given number of checks."""
 
@@ -223,5 +265,14 @@ def test_settings_from_env():
         "OOD_ALLOWED_NETWORKS": "127.0.0.0/8, 172.18.0.0/16",
     })
     assert parsed.gpu_url == "http://192.168.1.20:11434"
+    assert parsed.gpu_backend == "ollama"
     assert parsed.cpu_url is None
     assert [str(n) for n in parsed.allowed_networks] == ["127.0.0.0/8", "172.18.0.0/16"]
+
+    with pytest.raises(RuntimeError, match="OOD_GPU_BACKEND"):
+        b.Settings.from_env({
+            "OOD_GPU_URL": "http://192.168.1.20:8080",
+            "OOD_GPU_MODEL": "big",
+            "OOD_WOL_MAC": "02:00:00:00:00:01",
+            "OOD_GPU_BACKEND": "vllm",
+        })

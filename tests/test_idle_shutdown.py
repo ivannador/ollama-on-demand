@@ -66,6 +66,18 @@ def test_descendants():
     assert idle.descendants(101, TABLE) == []
 
 
+def test_llama_server_activity():
+    used = [{"id": 0, "id_task": 421, "is_processing": False}, {"id": 1, "is_processing": False}]
+    # First check: nothing to compare against yet.
+    assert idle.llama_server_activity(used, None) == (False, "421")
+    assert idle.llama_server_activity(used, "421") == (False, "421")
+    # A request since the last check, or one still running.
+    assert idle.llama_server_activity(used, "380") == (True, "421")
+    assert idle.llama_server_activity([{"id": 0, "id_task": 421, "is_processing": True}], "421") == (True, "421")
+    # Fresh server, no requests yet.
+    assert idle.llama_server_activity([{"id": 0, "is_processing": False}], None) == (False, "-1")
+
+
 def test_config_from_env():
     config = idle.Config.from_env({"IDLE_MINUTES": "30", "TERMINAL_SERVERS": "rex, tmux: server", "OLLAMA_URL": ""})
     assert config.idle_minutes == 30

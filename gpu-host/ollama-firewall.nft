@@ -1,5 +1,7 @@
-# Optional: let only loopback and the broker host reach Ollama (:11434) on the GPU host.
-# A separate nftables table, so iptables ACCEPT rules from Docker or Tailscale can't bypass the drop.
+# Optional: let only loopback and the broker host reach the inference server on the GPU host
+# (Ollama :11434, llama-server :8080). A separate nftables table, so iptables ACCEPT rules from
+# Docker or Tailscale can't bypass the drop. Run a containerized server with host networking:
+# a Docker-published port is forwarded, not delivered to this input chain.
 # Edit the broker address, then: sudo nft -f ollama-firewall.nft (persist with a oneshot unit or nftables.conf).
 table inet ollama_guard
 delete table inet ollama_guard
@@ -8,7 +10,7 @@ table inet ollama_guard {
     chain input {
         type filter hook input priority -10; policy accept;
         iifname "lo" accept
-        tcp dport 11434 ip saddr 192.168.1.10 accept
-        tcp dport 11434 drop
+        tcp dport { 11434, 8080 } ip saddr 192.168.1.10 accept
+        tcp dport { 11434, 8080 } drop
     }
 }

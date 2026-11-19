@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-Power off a GPU host that doubles as a workstation, once neither Ollama nor a
-person has used it for IDLE_MINUTES.
+Power off a GPU host that doubles as a workstation, once neither its inference
+server (Ollama or llama-server) nor a person has used it for IDLE_MINUTES.
 
 Runs from a systemd timer as root. Each run either records activity or, after
 IDLE_MINUTES without any, powers off. `--dry-run` only reports.
@@ -28,6 +28,7 @@ class Config:
     idle_minutes: float = 20
     load_threshold: float = 3.0
     ollama_url: str = "http://127.0.0.1:11434"
+    llama_server_url: str = ""
     ssh_ports: tuple[str, ...] = ("22",)
     rdp_ports: tuple[str, ...] = ("3389",)
     busy_commands: tuple[str, ...] = ("apt", "apt-get", "dpkg")
@@ -44,6 +45,7 @@ class Config:
             idle_minutes=float(env.get("IDLE_MINUTES", defaults.idle_minutes)),
             load_threshold=float(env.get("LOAD_THRESHOLD", defaults.load_threshold)),
             ollama_url=env.get("OLLAMA_URL", defaults.ollama_url),
+            llama_server_url=env.get("LLAMA_SERVER_URL", defaults.llama_server_url),
             ssh_ports=_list(env.get("SSH_PORTS", ",".join(defaults.ssh_ports))),
             rdp_ports=_list(env.get("RDP_PORTS", ",".join(defaults.rdp_ports))),
             busy_commands=_list(env.get("BUSY_COMMANDS", ",".join(defaults.busy_commands))),
@@ -141,6 +143,37 @@ def ollama_models(url: str) -> list[str]:
         return []
 
 
+def llama_server_activity(slots: list[dict], seen: str | None) -> tuple[bool, str]:
+    """
+    (busy, task counter) from llama-server's /slots. Its model stays loaded, so use
+    shows only as a slot processing or as a task id that changed since the last check.
+    """
+    task = str(max((s["id_task"] for s in slots if s.get("id_task") is not None), default=-1))
+    busy = any(s.get("is_processing") for s in slots) or (seen is not None and task != seen)
+    return busy, task
+
+
+def llama_server_busy(url: str, task_file: Path, record: bool) -> bool:
+    if not url:
+        return False
+    try:
+        with urllib.request.urlopen(f"{url.rstrip('/')}/slots", timeout=5) as response:
+            slots = json.load(response)
+    except Exception:
+        return False
+
+    try:
+        seen = task_file.read_text().strip()
+    except OSError:
+        seen = None
+
+    busy, task = llama_server_activity(slots, seen)
+    if record and task != seen:
+        task_file.parent.mkdir(parents=True, exist_ok=True)
+        task_file.write_text(f"{task}\n")
+    return busy
+
+
 def user_sessions() -> list[str]:
     """Logged-in user sessions: local desktop, RDP, SSH with a logind session."""
     sessions = []
@@ -191,12 +224,16 @@ def shutdown_inhibitors() -> list[str]:
     ]
 
 
-def busy_reasons(config: Config) -> list[str]:
+def busy_reasons(config: Config, record: bool) -> list[str]:
+    """Why the machine is in use; record=False leaves the llama-server task counter as it was."""
     table = process_table()
     reasons = []
 
     if models := ollama_models(config.ollama_url):
         reasons.append(f"ollama({','.join(models)})")
+    task_file = Path(config.state_file).with_name("llama-server-task")
+    if llama_server_busy(config.llama_server_url, task_file, record):
+        reasons.append("llama-server")
     if sessions := user_sessions():
         reasons.append(f"session({','.join(sessions)})")
     if remote := remote_activity(
@@ -235,7 +272,7 @@ def main(argv: list[str]) -> None:
     state_file = Path(config.state_file)
     now = time.time()
 
-    if reasons := busy_reasons(config):
+    if reasons := busy_reasons(config, record=not dry_run):
         print(f"busy: {' '.join(reasons)}")
         if not dry_run:
             state_file.parent.mkdir(parents=True, exist_ok=True)
