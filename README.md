@@ -9,7 +9,7 @@ Use the GPU in a machine that sleeps, including the PC you work on, as the Ollam
 
 - **Agents make background traffic.** Heartbeats, context compaction and memory jobs would keep a GPU box awake around the clock. Per-route wake rules let chat wake the GPU while background jobs never do.
 - **Reachable is not ready.** After a wake, Ollama can come up on the CPU without saying so, and `llama-server` answers while its model is still loading. The broker routes to the GPU only once the model is ready there.
-- **The GPU host may be your workstation.** It must never power off under you. The idle check counts logins, SSH sessions that run something, port forwards in use, RDP, terminal servers, other GPU work, load, package installs and shutdown inhibitors, but not an idle SSH tunnel.
+- **The GPU host may be your workstation.** It must never power off under you. The idle check counts logins, SSH sessions that run something, port forwards in use, RDP, terminal servers, other GPU work, load, package installs and shutdown inhibitors, but not an idle SSH tunnel or a remote desktop session left idle after the client disconnected.
 
 ## How the broker routes
 

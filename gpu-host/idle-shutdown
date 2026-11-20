@@ -32,7 +32,7 @@ class Config:
     ssh_ports: tuple[str, ...] = ("22",)
     rdp_ports: tuple[str, ...] = ("3389",)
     busy_commands: tuple[str, ...] = ("apt", "apt-get", "dpkg")
-    gpu_process_allowlist: tuple[str, ...] = ("ollama", "llama-server")
+    gpu_process_allowlist: tuple[str, ...] = ("ollama", "llama-server", "gnome-remote-desktop")
     terminal_servers: tuple[str, ...] = ()
     keep_awake_glob: str = "/home/*/.keep-awake"
     state_file: str = "/var/lib/idle-shutdown/last-busy"
@@ -174,8 +174,26 @@ def llama_server_busy(url: str, task_file: Path, record: bool) -> bool:
     return busy
 
 
-def user_sessions() -> list[str]:
-    """Logged-in user sessions: local desktop, RDP, SSH with a logind session."""
+def session_in_use(props: dict[str, str], rdp_connected: bool) -> bool:
+    """
+    Whether a logind session counts as someone logged in. A remote desktop session that
+    is idle with no RDP client connected doesn't: GNOME keeps those running after the
+    client disconnects.
+    """
+    if not props.get("Class", "").startswith("user") or props.get("State") not in ("active", "online"):
+        return False
+
+    abandoned_desktop = (
+        props.get("Remote") == "yes"
+        and props.get("Type") in ("wayland", "x11")
+        and props.get("IdleHint") == "yes"
+        and not rdp_connected
+    )
+    return not abandoned_desktop
+
+
+def user_sessions(rdp_connected: bool) -> list[str]:
+    """Logged-in user sessions: local desktop, remote desktop, SSH with a logind session."""
     sessions = []
 
     for line in run("loginctl", "list-sessions", "--no-legend").splitlines():
@@ -184,12 +202,12 @@ def user_sessions() -> list[str]:
             prop.split("=", 1)
             for prop in run(
                 "loginctl", "show-session", session_id,
-                "-p", "Class", "-p", "State", "-p", "Name", "-p", "Remote",
+                "-p", "Class", "-p", "State", "-p", "Name", "-p", "Remote", "-p", "Type", "-p", "IdleHint",
             ).splitlines()
             if "=" in prop
         )
 
-        if props.get("Class", "").startswith("user") and props.get("State") in ("active", "online"):
+        if session_in_use(props, rdp_connected):
             where = "remote" if props.get("Remote") == "yes" else "local"
             sessions.append(f"{props.get('Name')}@{where}")
 
@@ -234,11 +252,10 @@ def busy_reasons(config: Config, record: bool) -> list[str]:
     task_file = Path(config.state_file).with_name("llama-server-task")
     if llama_server_busy(config.llama_server_url, task_file, record):
         reasons.append("llama-server")
-    if sessions := user_sessions():
+    remote = remote_activity(run("ss", "-Htnp", "state", "established"), table, config.ssh_ports, config.rdp_ports)
+    if sessions := user_sessions(rdp_connected="rdp" in remote):
         reasons.append(f"session({','.join(sessions)})")
-    if remote := remote_activity(
-        run("ss", "-Htnp", "state", "established"), table, config.ssh_ports, config.rdp_ports
-    ):
+    if remote:
         reasons.append(f"remote({','.join(remote)})")
     if config.terminal_servers and (shells := terminal_sessions(table, config.terminal_servers)):
         reasons.append(f"terminals({shells})")

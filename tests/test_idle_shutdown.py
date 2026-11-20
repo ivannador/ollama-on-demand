@@ -66,6 +66,19 @@ def test_descendants():
     assert idle.descendants(101, TABLE) == []
 
 
+def test_session_in_use():
+    remote_desktop = {"Class": "user", "State": "active", "Remote": "yes", "Type": "wayland", "IdleHint": "yes"}
+    # Disconnected and idle: GNOME keeps the session, but nobody is using it.
+    assert not idle.session_in_use(remote_desktop, rdp_connected=False)
+    assert idle.session_in_use(remote_desktop, rdp_connected=True)
+    assert idle.session_in_use({**remote_desktop, "IdleHint": "no"}, rdp_connected=False)
+    # Local desktop and SSH sessions count even when idle.
+    assert idle.session_in_use({**remote_desktop, "Remote": "no"}, rdp_connected=False)
+    assert idle.session_in_use({**remote_desktop, "Type": "tty"}, rdp_connected=False)
+    # The login screen isn't a user.
+    assert not idle.session_in_use({**remote_desktop, "Class": "greeter", "Remote": "no"}, rdp_connected=False)
+
+
 def test_llama_server_activity():
     used = [{"id": 0, "id_task": 421, "is_processing": False}, {"id": 1, "is_processing": False}]
     # First check: nothing to compare against yet.

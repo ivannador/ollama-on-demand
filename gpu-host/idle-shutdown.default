@@ -14,8 +14,9 @@ SSH_PORTS=22
 RDP_PORTS=3389
 # Running processes with these names count as activity.
 BUSY_COMMANDS=apt,apt-get,dpkg
-# GPU compute processes with these names don't count (the inference servers themselves).
-GPU_PROCESS_ALLOWLIST=ollama,llama-server
+# GPU compute processes with these names don't count: the inference servers, and GNOME's
+# remote desktop daemon (its sessions and connections are checked above).
+GPU_PROCESS_ALLOWLIST=ollama,llama-server,gnome-remote-desktop
 # Shells under these terminal-server processes count as activity, e.g. "tmux: server". Empty = off.
 TERMINAL_SERVERS=
 # Any matching file keeps the machine on: touch ~/.keep-awake, remove it when done.
