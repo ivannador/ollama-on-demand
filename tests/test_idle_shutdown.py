@@ -91,6 +91,14 @@ def test_llama_server_activity():
     assert idle.llama_server_activity([{"id": 0, "is_processing": False}], None) == (False, "-1")
 
 
+def test_other_gpu_processes(tmp_path, monkeypatch):
+    monkeypatch.setattr(idle, "run", lambda *args: "/usr/bin/llama-server\n/opt/game/game.exe\n")
+    assert idle.other_gpu_processes(("llama-server",), str(tmp_path)) == ["game.exe"]
+    # Driver not loaded.
+    monkeypatch.setattr(idle, "run", lambda *args: "NVIDIA-SMI has failed because it couldn't communicate with the NVIDIA driver.\n")
+    assert idle.other_gpu_processes(("llama-server",), str(tmp_path / "nvidia")) == []
+
+
 def test_config_from_env():
     config = idle.Config.from_env({"IDLE_MINUTES": "30", "TERMINAL_SERVERS": "rex, tmux: server", "OLLAMA_URL": ""})
     assert config.idle_minutes == 30

@@ -214,7 +214,11 @@ def user_sessions(rdp_connected: bool) -> list[str]:
     return sessions
 
 
-def other_gpu_processes(allowlist) -> list[str]:
+def other_gpu_processes(allowlist, driver: str = "/sys/module/nvidia") -> list[str]:
+    # Without the driver loaded nothing can use the GPU, and nvidia-smi only prints an error.
+    if not Path(driver).exists():
+        return []
+
     output = run("nvidia-smi", "--query-compute-apps=process_name", "--format=csv,noheader")
     return [
         os.path.basename(name.strip())
